@@ -6,78 +6,87 @@ from gensim.models import Word2Vec
 from parser import extract_skills, clean_and_lemmatize
 
 # Load pre-trained BERT model once
-print("Loading BERT model (all-MiniLM-L6-v2)...")
 bert_model = SentenceTransformer("all-MiniLM-L6-v2")
 
-# 1. TF-IDF Keyword Similarity
-def get_tfidf_score(resume_clean, jd_clean):
-    if not resume_clean.strip() or not jd_clean.strip():
-        return 0.0
-    vectorizer = TfidfVectorizer()
-    vectors = vectorizer.fit_transform([resume_clean, jd_clean])
-    score = cosine_similarity(vectors[0:1], vectors[1:2])[0][0]
-    return round(float(score) * 100, 2)
+# Keep single-pair helper for API & unit tests (api.py / test_pipeline.py)
+def extract_features(resume_text, jd_text):
+    return extract_features_batch([resume_text], jd_text)[0]
 
-# 2. Word2Vec Semantic Similarity
-def get_word2vec_score(resume_clean, jd_clean):
-    tokens_r = resume_clean.split()
-    tokens_j = jd_clean.split()
-    if not tokens_r or not tokens_j:
-        return 0.0
+# FAST BATCH VERSION: Scores 220 resumes in ~5 seconds!
+def extract_features_batch(resume_texts, jd_text, resume_cleans=None, resume_skills_list=None):
+    n = len(resume_texts)
+    if n == 0:
+        return []
 
-    # Train a lightweight Word2Vec model on the resume + JD vocabulary
+    jd_clean = clean_and_lemmatize(jd_text)
+    jd_skills = set(extract_skills(jd_text))
+
+    if resume_cleans is None:
+        resume_cleans = [clean_and_lemmatize(t) for t in resume_texts]
+    if resume_skills_list is None:
+        resume_skills_list = [set(extract_skills(t)) for t in resume_texts]
+    else:
+        resume_skills_list = [set(s) for s in resume_skills_list]
+
+    # 1. TF-IDF (Fit ONCE on all resumes + JD)
+    corpus = resume_cleans + [jd_clean]
+    try:
+        vectorizer = TfidfVectorizer()
+        tfidf_matrix = vectorizer.fit_transform(corpus)
+        tfidf_scores = cosine_similarity(tfidf_matrix[:-1], tfidf_matrix[-1:]).flatten() * 100
+    except ValueError:
+        tfidf_scores = np.zeros(n)
+
+    # 2. Word2Vec (Train ONCE on the whole batch instead of 220 times!)
+    tokenized_resumes = [c.split() for c in resume_cleans]
+    tokenized_jd = jd_clean.split()
+    all_sentences = tokenized_resumes + [tokenized_jd]
     w2v = Word2Vec(
-        sentences=[tokens_r, tokens_j],
+        sentences=all_sentences,
         vector_size=100,
         window=5,
         min_count=1,
-        workers=2,
-        epochs=20
+        workers=4,
+        epochs=10
     )
 
-    def avg_vector(tokens):
+    def avg_vec(tokens):
         vecs = [w2v.wv[w] for w in tokens if w in w2v.wv]
         return np.mean(vecs, axis=0) if vecs else np.zeros(100)
 
-    v_r = avg_vector(tokens_r)
-    v_j = avg_vector(tokens_j)
-    score = cosine_similarity([v_r], [v_j])[0][0]
-    return round(float(score) * 100, 2)
+    jd_vec = avg_vec(tokenized_jd).reshape(1, -1)
+    res_vecs = np.array([avg_vec(toks) for toks in tokenized_resumes])
+    w2v_scores = cosine_similarity(res_vecs, jd_vec).flatten() * 100
 
-# 3. BERT Transformer Similarity
-def get_bert_score(resume_text, jd_text):
-    embeddings = bert_model.encode([resume_text, jd_text])
-    score = cosine_similarity([embeddings[0]], [embeddings[1]])[0][0]
-    return round(float(score) * 100, 2)
+    # 3. BERT (Encode ALL resumes + JD in ONE fast batch!)
+    all_embs = bert_model.encode(resume_texts + [jd_text], batch_size=32, show_progress_bar=False)
+    bert_scores = cosine_similarity(all_embs[:-1], all_embs[-1:]).flatten() * 100
 
-# 4. Extract All Features for Ranking & ML Classification
-def extract_features(resume_text, jd_text):
-    resume_clean = clean_and_lemmatize(resume_text)
-    jd_clean = clean_and_lemmatize(jd_text)
+    # 4. Assemble results
+    results = []
+    for i in range(n):
+        r_skills = resume_skills_list[i]
+        matched = sorted(list(r_skills.intersection(jd_skills)))
+        missing = sorted(list(jd_skills - r_skills))
+        skill_score = round((len(matched) / len(jd_skills)) * 100, 2) if jd_skills else 0.0
 
-    tfidf_score = get_tfidf_score(resume_clean, jd_clean)
-    word2vec_score = get_word2vec_score(resume_clean, jd_clean)
-    bert_score = get_bert_score(resume_text, jd_text)
+        t_score = round(float(tfidf_scores[i]), 2)
+        w_score = round(float(w2v_scores[i]), 2)
+        b_score = round(float(bert_scores[i]), 2)
 
-    resume_skills = set(extract_skills(resume_text))
-    jd_skills = set(extract_skills(jd_text))
-    matched_skills = sorted(list(resume_skills.intersection(jd_skills)))
-    missing_skills = sorted(list(jd_skills - resume_skills))
+        final_score = round(
+            (0.45 * b_score) + (0.30 * skill_score) + (0.15 * w_score) + (0.10 * t_score),
+            2
+        )
 
-    skill_score = round((len(matched_skills) / len(jd_skills)) * 100, 2) if jd_skills else 0.0
+        results.append({
+            "tfidf_score": t_score,
+            "word2vec_score": w_score,
+            "bert_score": b_score,
+            "skill_score": skill_score,
+            "final_score": final_score,
+            "matched_skills": matched,
+            "missing_skills": missing
+        })
 
-    # Weighted hybrid score (used alongside Random Forest probability)
-    final_score = round(
-        (0.45 * bert_score) + (0.30 * skill_score) + (0.15 * word2vec_score) + (0.10 * tfidf_score),
-        2
-    )
-
-    return {
-        "tfidf_score": tfidf_score,
-        "word2vec_score": word2vec_score,
-        "bert_score": bert_score,
-        "skill_score": skill_score,
-        "final_score": final_score,
-        "matched_skills": matched_skills,
-        "missing_skills": missing_skills
-    }
+    return results

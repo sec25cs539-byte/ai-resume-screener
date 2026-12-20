@@ -12,7 +12,7 @@ from parser import (
     extract_text_from_txt,
     parse_resume
 )
-from matcher import extract_features
+from matcher import extract_features_batch
 
 # --- PAGE CONFIG ---
 st.set_page_config(page_title="AI Resume Screener", page_icon="📄", layout="wide")
@@ -97,9 +97,13 @@ with st.sidebar:
                 mime="text/csv"
             )
 
-# --- LOAD RANDOM FOREST MODEL ---
-RF_MODEL_PATH = "rf_ranker.pkl"
-rf_model = joblib.load(RF_MODEL_PATH) if os.path.exists(RF_MODEL_PATH) else None
+# --- LOAD RANDOM FOREST MODEL (CACHED) ---
+@st.cache_resource
+def load_rf_model():
+    path = "rf_ranker.pkl"
+    return joblib.load(path) if os.path.exists(path) else None
+
+rf_model = load_rf_model()
 
 # --- MAIN DASHBOARD ---
 st.title("📄 AI-Based Resume Screening & Ranking Dashboard")
@@ -135,8 +139,11 @@ if st.button("🚀 Screen & Rank Candidates", type="primary"):
     elif not uploaded_files:
         st.warning("Please upload at least one resume file!")
     else:
-        with st.spinner("Parsing resumes and running TF-IDF, Word2Vec, BERT & Random Forest..."):
-            results = []
+        with st.spinner("Parsing resumes and running batched TF-IDF, Word2Vec, BERT & Random Forest..."):
+            raw_texts = []
+            parsed_list = []
+            filenames = []
+
             for file in uploaded_files:
                 fname = file.name.lower()
                 raw_bytes = file.read()
@@ -148,31 +155,43 @@ if st.button("🚀 Screen & Rank Candidates", type="primary"):
                 else:
                     raw_text = extract_text_from_txt(raw_bytes)
 
-                parsed = parse_resume(raw_text)
-                feats = extract_features(raw_text, jd_text)
+                filenames.append(file.name)
+                raw_texts.append(raw_text)
+                parsed_list.append(parse_resume(raw_text))
 
-                rf_prob = None
-                ai_decision = "N/A"
-                if rf_model is not None:
-                    X = np.array([[
-                        feats["tfidf_score"],
-                        feats["word2vec_score"],
-                        feats["bert_score"],
-                        feats["skill_score"]
-                    ]])
-                    rf_prob = round(float(rf_model.predict_proba(X)[0][1]) * 100, 2)
-                    ai_decision = "Shortlist" if rf_prob >= 50.0 else "Reject"
+            # ONE single batch call for all uploaded resumes!
+            feats_list = extract_features_batch(
+                raw_texts,
+                jd_text,
+                resume_cleans=[p["cleaned_text"] for p in parsed_list],
+                resume_skills_list=[p["skills"] for p in parsed_list]
+            )
 
+            # Batch Random Forest prediction
+            rf_probs = [0.0] * len(uploaded_files)
+            ai_decisions = ["N/A"] * len(uploaded_files)
+            if rf_model is not None:
+                X_batch = np.array([[
+                    f["tfidf_score"], f["word2vec_score"], f["bert_score"], f["skill_score"]
+                ] for f in feats_list])
+                probs = rf_model.predict_proba(X_batch)[:, 1] * 100
+                rf_probs = [round(float(p), 2) for p in probs]
+                ai_decisions = ["Shortlist" if p >= 50.0 else "Reject" for p in rf_probs]
+
+            results = []
+            for i in range(len(uploaded_files)):
+                parsed = parsed_list[i]
+                feats = feats_list[i]
                 results.append({
-                    "File": file.name,
+                    "File": filenames[i],
                     "Name": parsed["name"],
                     "Email": parsed["email"],
                     "Phone": parsed["phone"],
                     "Education": ", ".join(parsed["education"]),
                     "Exp (Yrs)": parsed["experience_years"],
                     "Final Score (%)": feats["final_score"],
-                    "RF Match Prob (%)": rf_prob if rf_prob is not None else 0.0,
-                    "AI Recommendation": ai_decision,
+                    "RF Match Prob (%)": rf_probs[i],
+                    "AI Recommendation": ai_decisions[i],
                     "BERT (%)": feats["bert_score"],
                     "Word2Vec (%)": feats["word2vec_score"],
                     "TF-IDF (%)": feats["tfidf_score"],
